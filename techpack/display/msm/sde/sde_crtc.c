@@ -37,6 +37,7 @@
 #include "sde_color_processing.h"
 #include "sde_encoder.h"
 #include "sde_connector.h"
+#include "dsi_display.h"
 #include "sde_vbif.h"
 #include "sde_power_handle.h"
 #include "sde_core_perf.h"
@@ -529,6 +530,36 @@ static void _sde_crtc_setup_blend_cfg(struct sde_crtc_mixer *mixer,
 		"format: %4.4s, alpha_enable %u fg alpha:0x%x bg alpha:0x%x blend_op:0x%x\n",
 		(char *) &format->base.pixel_format,
 		format->alpha_enable, fg_alpha, bg_alpha, blend_op);
+}
+
+static u32 _sde_crtc_get_dc_alpha(struct drm_crtc *crtc)
+{
+	struct sde_crtc_state *cstate;
+	int i;
+
+	if (!crtc || !crtc->state)
+		return 0;
+
+	cstate = to_sde_crtc_state(crtc->state);
+	for (i = 0; i < cstate->num_connectors; i++) {
+		struct drm_connector *conn = cstate->connectors[i];
+		struct sde_connector *c_conn;
+		struct dsi_display *display;
+
+		if (!conn)
+			continue;
+		c_conn = to_sde_connector(conn);
+		if (!c_conn ||
+		    c_conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+		    !c_conn->display)
+			continue;
+		display = (struct dsi_display *)c_conn->display;
+		if (display->display_selection_type == DSI_PRIMARY &&
+		    display->panel)
+			return dsi_panel_get_dc_alpha(display->panel);
+	}
+
+	return 0;
 }
 
 static void _sde_crtc_setup_dim_layer_cfg(struct drm_crtc *crtc,
@@ -1555,12 +1586,58 @@ static void _sde_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 	_sde_crtc_set_src_split_order(crtc, pstates, cnt);
 
 	if (lm && lm->ops.setup_dim_layer) {
+		u32 dc_alpha = _sde_crtc_get_dc_alpha(crtc);
+
 		cstate = to_sde_crtc_state(crtc->state);
 		if (test_bit(SDE_CRTC_DIRTY_DIM_LAYERS, cstate->dirty)) {
 			for (i = 0; i < cstate->num_dim_layers; i++)
 				_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
 						mixer, &cstate->dim_layer[i]);
 			clear_bit(SDE_CRTC_DIRTY_DIM_LAYERS, cstate->dirty);
+		}
+
+		if (dc_alpha > 0 && crtc->state &&
+		    crtc->state->adjusted_mode.hdisplay &&
+		    crtc->state->adjusted_mode.vdisplay) {
+			enum sde_stage max_stage = SDE_STAGE_BASE;
+			enum sde_stage dc_stage;
+
+			for (i = 0; i < cnt; i++) {
+				if (pstates[i].stage != SKIP_STAGING_PIPE_ZPOS &&
+				    pstates[i].sde_pstate->stage > max_stage)
+					max_stage = pstates[i].sde_pstate->stage;
+			}
+			for (i = 0; i < cstate->num_dim_layers; i++) {
+				if (cstate->dim_layer[i].stage > max_stage)
+					max_stage = cstate->dim_layer[i].stage;
+			}
+
+			dc_stage = max_stage + 1;
+			if (dc_stage < SDE_STAGE_0)
+				dc_stage = SDE_STAGE_0;
+
+			if (lm->cap && lm->cap->sblk &&
+			    dc_stage <= lm->cap->sblk->maxblendstages) {
+				struct sde_hw_dim_layer dc_dim = { 0 };
+
+				dc_dim.flags = SDE_DRM_DIM_LAYER_INCLUSIVE;
+				dc_dim.stage = dc_stage;
+				dc_dim.rect.x = 0;
+				dc_dim.rect.y = 0;
+				dc_dim.rect.w =
+					crtc->state->adjusted_mode.hdisplay;
+				dc_dim.rect.h =
+					crtc->state->adjusted_mode.vdisplay;
+				dc_dim.color_fill.color_3 = dc_alpha & 0xFF;
+
+				_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
+						mixer, &dc_dim);
+				sde_crtc->dc_dim_applied = true;
+			} else {
+				sde_crtc->dc_dim_applied = false;
+			}
+		} else {
+			sde_crtc->dc_dim_applied = false;
 		}
 	}
 
@@ -1674,6 +1751,10 @@ static void _sde_crtc_blend_setup(struct drm_crtc *crtc,
 		clear_bit(SDE_CRTC_DIRTY_DIM_LAYERS, &sde_crtc->revalidate_mask);
 	}
 
+	if (sde_crtc->dc_dim_applied ||
+	    (add_planes && _sde_crtc_get_dc_alpha(crtc) > 0))
+		set_bit(SDE_CRTC_DIRTY_DIM_LAYERS, sde_crtc_state->dirty);
+
 	for (i = 0; i < sde_crtc->num_mixers; i++) {
 		if (!mixer[i].hw_lm) {
 			SDE_ERROR("invalid lm or ctl assigned to mixer\n");
@@ -1697,6 +1778,8 @@ static void _sde_crtc_blend_setup(struct drm_crtc *crtc,
 
 	if (add_planes)
 		_sde_crtc_blend_setup_mixer(crtc, old_state, sde_crtc, mixer);
+	else
+		sde_crtc->dc_dim_applied = false;
 
 	for (i = 0; i < sde_crtc->num_mixers; i++) {
 		const struct sde_rect *lm_roi = &sde_crtc_state->lm_roi[i];

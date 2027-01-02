@@ -395,6 +395,8 @@ struct sde_crtc {
 
 	struct drm_property_blob *dspp_blob_info;
 	u32 cached_encoder_mask;
+
+	bool dc_dim_applied;
 };
 
 enum sde_crtc_dirty_flags {
